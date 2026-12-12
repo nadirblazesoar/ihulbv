@@ -1,0 +1,8 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+"""Run all linters — Ralph Wiggum Loop step 1."""
+import subprocess, sys
+ok = True
+for f in ["linters/layering.py", "linters/no_lookahead.py", "linters/determinism.py", "linters/taste.py"]:
+    r = subprocess.run([sys.executable, f])
+    ok &= r.returncode == 0
+sys.exit(0 if ok else 1)

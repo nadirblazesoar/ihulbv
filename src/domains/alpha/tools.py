@@ -1,0 +1,162 @@
+"""Deterministic indicator and structure tools.
+
+Pure and PIT-safe: functions receive only `bars_asof` (`ts<=t`), use pandas to
+keep dependencies boring, and never inspect beyond the final input bar.
+"""
+from __future__ import annotations
+import numpy as np
+import pandas as pd
+
+
+def rsi(close: pd.Series, window: int = 14) -> pd.Series:
+    d = close.diff()
+    up = d.clip(lower=0.0)
+    dn = -d.clip(upper=0.0)
+    ru = up.ewm(alpha=1.0 / window, min_periods=window, adjust=False).mean()
+    rd = dn.ewm(alpha=1.0 / window, min_periods=window, adjust=False).mean()
+    rs = ru / rd.replace(0.0, np.nan)
+    return (100.0 - 100.0 / (1.0 + rs)).fillna(50.0)
+
+
+def macd(close: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.DataFrame:
+    f = close.ewm(span=fast, adjust=False).mean()
+    s = close.ewm(span=slow, adjust=False).mean()
+    m = f - s
+    sig = m.ewm(span=signal, adjust=False).mean()
+    return pd.DataFrame({"macd": m, "signal": sig, "hist": m - sig})
+
+
+def stoch(df: pd.DataFrame, window: int = 14, smooth: int = 3) -> pd.DataFrame:
+    lo = df["low"].rolling(window).min()
+    hi = df["high"].rolling(window).max()
+    denom = (hi - lo).replace(0.0, np.nan)
+    k = (100.0 * (df["close"] - lo) / denom).fillna(50.0)
+    return pd.DataFrame({"k": k, "d": k.rolling(smooth).mean().fillna(50.0)})
+
+
+def roc(close: pd.Series, window: int = 10) -> pd.Series:
+    return (100.0 * (close / close.shift(window) - 1.0)).fillna(0.0)
+
+
+def willr(df: pd.DataFrame, window: int = 14) -> pd.Series:
+    hi = df["high"].rolling(window).max()
+    lo = df["low"].rolling(window).min()
+    denom = (hi - lo).replace(0.0, np.nan)
+    return (-100.0 * (hi - df["close"]) / denom).fillna(-50.0)
+
+
+def atr(df: pd.DataFrame, window: int = 14) -> pd.Series:
+    pc = df["close"].shift(1)
+    tr = pd.concat([(df["high"] - df["low"]).abs(),
+                    (df["high"] - pc).abs(),
+                    (df["low"] - pc).abs()], axis=1).max(axis=1)
+    return tr.rolling(window).mean()
+
+
+def range_position(bars_asof: pd.DataFrame, window: int = 20) -> float:
+    """Current close position in the trailing range, from 0 to 1."""
+    hist = bars_asof.iloc[:-1].tail(window)
+    if len(hist) < 2:
+        return 0.5
+    lo, hi = float(hist["low"].min()), float(hist["high"].max())
+    if hi <= lo:
+        return 0.5
+    c = float(bars_asof.iloc[-1]["close"])
+    return float(max(0.0, min(1.0, (c - lo) / (hi - lo))))
+
+
+def breakout(bars_asof: pd.DataFrame, window: int = 20) -> str:
+    """Whether the current close breaks the trailing range."""
+    hist = bars_asof.iloc[:-1].tail(window)
+    if len(hist) < 2:
+        return "none"
+    c = float(bars_asof.iloc[-1]["close"])
+    if c > float(hist["high"].max()):
+        return "up"
+    if c < float(hist["low"].min()):
+        return "down"
+    return "none"
+
+
+def engulfing(bars_asof: pd.DataFrame) -> str:
+    """Classify the final two-bar engulfing pattern."""
+    if len(bars_asof) < 2:
+        return "none"
+    p, c = bars_asof.iloc[-2], bars_asof.iloc[-1]
+    bull = c["close"] > c["open"] and p["close"] < p["open"] and c["open"] <= p["close"] and c["close"] >= p["open"]
+    if bull:
+        return "bull"
+    bear = c["close"] < c["open"] and p["close"] > p["open"] and c["open"] >= p["close"] and c["close"] <= p["open"]
+    return "bear" if bear else "none"
+
+
+def trend_slope(bars_asof: pd.DataFrame, window: int = 30) -> tuple[float, float]:
+    """Return slope (bps/bar) and R2 for a trailing log-close fit."""
+    hist = bars_asof.tail(window + 1)
+    if len(hist) < 5:
+        return (0.0, 0.0)
+    y = np.log(hist["close"].to_numpy(dtype=float))
+    x = np.arange(len(y), dtype=float)
+    slope, intercept = np.polyfit(x, y, 1)
+    pred = slope * x + intercept
+    ss_tot = float(((y - y.mean()) ** 2).sum())
+    r2 = 1.0 - float(((y - pred) ** 2).sum()) / ss_tot if ss_tot > 0 else 0.0
+    return (float(slope * 10_000.0), float(r2))
+
+
+def chaikin_money_flow(df: pd.DataFrame, window: int = 20) -> pd.Series:
+    """Chaikin Money Flow (CMF): pure PIT-safe using only trailing bars."""
+    high, low, close, vol = df["high"], df["low"], df["close"], df["volume"]
+    denom = (high - low).replace(0.0, np.nan)
+    mf_mult = ((close - low) - (high - close)) / denom
+    mf_vol = mf_mult.fillna(0.0) * vol
+    vol_sum = vol.rolling(window).sum().replace(0.0, np.nan)
+    cmf = mf_vol.rolling(window).sum() / vol_sum
+    return cmf.fillna(0.0).clip(-1.0, 1.0)
+
+
+def money_flow_index(df: pd.DataFrame, window: int = 14) -> pd.Series:
+    """Money Flow Index (MFI): pure PIT-safe volume-weighted flow oscillator."""
+    tp = (df["high"] + df["low"] + df["close"]) / 3.0
+    rmf = tp * df["volume"]
+    diff = tp.diff()
+    pos_flow = rmf.where(diff > 0, 0.0)
+    neg_flow = rmf.where(diff < 0, 0.0)
+    pos_sum = pos_flow.rolling(window).sum()
+    neg_sum = neg_flow.rolling(window).sum()
+    ratio = pos_sum / neg_sum.replace(0.0, np.nan)
+    mfi = 100.0 - (100.0 / (1.0 + ratio))
+    return mfi.fillna(50.0).clip(0.0, 100.0)
+
+
+def fast_breakout(bars_asof: pd.DataFrame, window: int = 5) -> float:
+    """Fast range breakout with volume surge check: 1.0 (bull), -1.0 (bear), 0.0 (none)."""
+    if len(bars_asof) < window + 1:
+        return 0.0
+    hist = bars_asof.iloc[:-1].tail(window)
+    last = bars_asof.iloc[-1]
+    hi = float(hist["high"].max())
+    lo = float(hist["low"].min())
+    c = float(last["close"])
+    avg_vol = float(hist["volume"].mean())
+    vol_surge = float(last["volume"]) > 1.1 * avg_vol
+    if c > hi and vol_surge:
+        return 1.0
+    if c < lo and vol_surge:
+        return -1.0
+    return 0.0
+
+
+def fast_mean_reversion(bars_asof: pd.DataFrame, window: int = 3) -> float:
+    """Fast oversold/overbought counter-trend impulse using short-term ROC."""
+    if len(bars_asof) < window + 1:
+        return 0.0
+    c = bars_asof["close"]
+    r = float(roc(c, window).iloc[-1])
+    if r < -2.0:
+        return 1.0
+    if r > 2.0:
+        return -1.0
+    return 0.0
+
+
